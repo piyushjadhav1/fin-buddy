@@ -56,5 +56,3 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (2);
-INSERT OR IGNORE INTO schema_migrations(version) VALUES (3);

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
+
+from .schema_checks import (
+    CURRENT_SCHEMA_VERSION,
+    create_fresh_schema,
+    current_schema_issues,
+    require_supported_sqlite,
+)
 
 
 CATEGORIES = (
@@ -41,45 +49,106 @@ class Database:
     """Create and query the FinBuddy transaction database."""
 
     def __init__(self, path: str | Path = "data/finbuddy.sqlite3") -> None:
+        require_supported_sqlite()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path)
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA foreign_keys = ON")
-        self._initialize()
+        connection = sqlite3.connect(self.path)
+        self._connection = connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            foreign_keys_enabled = connection.execute(
+                "PRAGMA foreign_keys"
+            ).fetchone()[0]
+            if foreign_keys_enabled != 1:
+                raise RuntimeError(
+                    f"SQLite foreign-key enforcement could not be enabled for {self.path}."
+                )
+            self._initialize()
+        except BaseException:
+            connection.close()
+            raise
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """Commit one complete write operation or roll all of it back."""
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._connection.commit()
+        except BaseException:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
 
     def _initialize(self) -> None:
-        existing = self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transactions'"
-        ).fetchone()
-        if existing:
-            columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(transactions)")
-            }
-            if "amount_paise" not in columns:
-                raise RuntimeError(
-                    f"Database at {self.path} needs migration. "
-                    "Run: python3 -m db.migrate " + str(self.path)
-                )
-            migration_table = self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-            ).fetchone()
-            version = (
-                self._connection.execute(
-                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
-                ).fetchone()[0]
-                if migration_table
-                else 0
+        objects = self._connection.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE type IN ('table', 'view', 'index', 'trigger') "
+            "AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        tables = {row["name"] for row in objects if row["type"] == "table"}
+        if not objects:
+            schema_path = Path(__file__).with_name("schema.sql")
+            create_fresh_schema(
+                self._connection,
+                schema_path.read_text(encoding="utf-8"),
             )
-            if version < 3:
-                raise RuntimeError(
-                    f"Database at {self.path} needs migration. "
-                    "Run: python3 -m db.migrate " + str(self.path)
+            return
+
+        if "transactions" not in tables:
+            raise RuntimeError(
+                f"Database at {self.path} has schema objects but no transactions table; "
+                "refusing to initialize over a partial database."
+            )
+
+        migration_table_exists = "schema_migrations" in tables
+        version = 0
+        if migration_table_exists:
+            migration_columns = {
+                row["name"]
+                for row in self._connection.execute(
+                    "PRAGMA table_info(schema_migrations)"
                 )
-        schema_path = Path(__file__).with_name("schema.sql")
-        self._connection.executescript(schema_path.read_text(encoding="utf-8"))
-        self._connection.commit()
+            }
+            if not {"version", "applied_at"}.issubset(migration_columns):
+                raise RuntimeError(
+                    f"Database at {self.path} has an incomplete schema_migrations table."
+                )
+            version_rows = self._connection.execute(
+                "SELECT version, typeof(version) FROM schema_migrations"
+            ).fetchall()
+            if any(
+                storage_type != "integer"
+                or not isinstance(recorded_version, int)
+                or recorded_version < 1
+                for recorded_version, storage_type in version_rows
+            ):
+                raise RuntimeError(
+                    f"Database at {self.path} has invalid schema migration versions."
+                )
+            version = max((row[0] for row in version_rows), default=0)
+
+        if version > CURRENT_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database at {self.path} uses schema version {version}, newer than "
+                f"this database layer supports ({CURRENT_SCHEMA_VERSION})."
+            )
+        if version < CURRENT_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database at {self.path} needs migration. "
+                "Run: python3 -m db.migrate " + str(self.path)
+            )
+
+        issues = current_schema_issues(
+            self._connection,
+            require_current_version=True,
+        )
+        if issues:
+            raise RuntimeError(
+                f"Database at {self.path} claims schema version 3 but is incomplete: "
+                + "; ".join(issues)
+            )
 
     def close(self) -> None:
         self._connection.close()
@@ -95,25 +164,25 @@ class Database:
     ) -> int:
         """Insert one transaction, optionally recording its import source."""
         amount_paise = self._validate(transaction)
-        batch_id = self._create_import_batch(import_source)
-        cursor = self._connection.execute(
-            """
-            INSERT INTO transactions
-                (raw_text, amount_paise, date, txn_type, merchant, category,
-                 import_batch_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                transaction.raw_text,
-                amount_paise,
-                transaction.date,
-                transaction.txn_type,
-                transaction.merchant,
-                transaction.category,
-                batch_id,
-            ),
-        )
-        self._connection.commit()
+        with self._write_transaction():
+            batch_id = self._create_import_batch(import_source)
+            cursor = self._connection.execute(
+                """
+                INSERT INTO transactions
+                    (raw_text, amount_paise, date, txn_type, merchant, category,
+                     import_batch_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transaction.raw_text,
+                    amount_paise,
+                    transaction.date,
+                    transaction.txn_type,
+                    transaction.merchant,
+                    transaction.category,
+                    batch_id,
+                ),
+            )
         return int(cursor.lastrowid)
 
     def add_transactions(
@@ -140,18 +209,17 @@ class Database:
         if not values:
             return 0
 
-        batch_id = self._create_import_batch(import_source)
-
-        self._connection.executemany(
-            """
-            INSERT INTO transactions
-                (raw_text, amount_paise, date, txn_type, merchant, category,
-                 import_batch_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [value + (batch_id,) for value in values],
-        )
-        self._connection.commit()
+        with self._write_transaction():
+            batch_id = self._create_import_batch(import_source)
+            self._connection.executemany(
+                """
+                INSERT INTO transactions
+                    (raw_text, amount_paise, date, txn_type, merchant, category,
+                     import_batch_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [value + (batch_id,) for value in values],
+            )
         return len(values)
 
     def list_import_batches(self) -> list[sqlite3.Row]:
@@ -187,10 +255,10 @@ class Database:
         """Permanently delete a transaction; return whether one row was removed."""
         if not isinstance(transaction_id, int) or transaction_id < 1:
             raise ValueError("transaction_id must be a positive integer")
-        cursor = self._connection.execute(
-            "DELETE FROM transactions WHERE id = ?", (transaction_id,)
-        )
-        self._connection.commit()
+        with self._write_transaction():
+            cursor = self._connection.execute(
+                "DELETE FROM transactions WHERE id = ?", (transaction_id,)
+            )
         return cursor.rowcount == 1
 
     def list_transactions(

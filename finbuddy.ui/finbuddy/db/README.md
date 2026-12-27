@@ -62,6 +62,12 @@ Run the validation checks with:
 python3 -m db.validate data/testing.sqlite3
 ```
 
+Validation opens the selected database read-only. It checks SQLite integrity,
+foreign keys, schema version and structure, required indexes and generated
+amount-column definition, transaction values, and import-batch metadata.
+Structural errors are reported before row checks that depend on the missing or
+malformed schema.
+
 ## Migrate existing databases
 
 Back up and migrate the local testing and app databases with:
@@ -78,6 +84,20 @@ input filename is stored, not its full path. To migrate one database explicitly:
 ```bash
 python3 -m db.migrate data/testing.sqlite3
 ```
+
+Fresh database creation verifies the complete current schema before recording
+its migration versions. Opening an existing database checks its recorded
+version and structure; it does not run the schema script to repair an
+incomplete database. Migrate older databases with the command above, and
+resolve any reported version/schema mismatch before using that database.
+
+The database requires SQLite 3.31.0 or newer for generated-column support.
+Before a migration changes an existing database, its backup is opened
+independently and checked for SQLite integrity and foreign-key violations.
+Table-rebuild migrations preserve explicit custom indexes and triggers; if a
+custom object cannot be recreated, the migration rolls back. Table-level
+unique constraints that cannot be preserved as standalone objects stop the
+migration with an error.
 
 The parser and Python API continue to accept `amount` in rupees. Reads expose
 `amount` in rupees and `amount_paise` as the exact stored integer. Use
