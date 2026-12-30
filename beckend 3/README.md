@@ -1,90 +1,96 @@
-# Student Spending Backend
+# FinBuddy Backend
 
-A FastAPI backend for parsing bank/UPI SMS, categorizing transactions, saving transaction history, and returning summaries and basic saving tips. It delegates transaction storage and validation to the existing FinBuddy database layer in `finbuddy.ui/finbuddy/db`.
+A FastAPI service for FinBuddy transaction validation, SQLite storage, summaries, and starter SMS parsing. The app entry point is main1.py. It uses the existing FinBuddy data layer and does not create a replacement database or run database migrations.
 
-## Transaction model
+## Requirements
 
-Each transaction contains these six agreed fields:
-
-| Field | Current default |
-| --- | --- |
-| `raw_text` | Original SMS; read-only after creation |
-| `amount` | Non-negative JSON number, in the configured currency's major units |
-| `date` | ISO calendar date, `YYYY-MM-DD` |
-| `txn_type` | `debit` or `credit` |
-| `merchant` | Nullable string; use `null` when unavailable |
-| `category` | `Food`, `Travel`, `Shopping`, `Bills/Recharge`, `Fees`, `Entertainment`, or `Others` |
-
-The API wraps the six-field transaction in a resource object with a database-generated `id`. The agreed transaction model itself remains these six fields.
-
-## Backend contract aligned to the existing database
-
-The backend reads the existing database contract without changing its schema. The web UI may apply stricter input rules where its current form requires them:
-
-- Currency: `INR`; amount precision: 2 decimal places. Amounts are stored internally as integer minor units to avoid floating-point accumulation in the database. There is no currency field in the agreed six-field transaction model.
-- Date: `YYYY-MM-DD`; invalid dates are rejected. The SMS parser requires a date in the text and never substitutes today's date. Merchant extraction may return `null` when the SMS does not identify a merchant. The parse endpoint and stored `raw_text` both accept up to 10,000 characters.
-- Validation: amount must be non-negative, finite, at most `999999999.99`, and within two decimal places; merchant may be `null` but cannot be blank; raw text cannot be blank; transaction type and category must exactly match the database lists; unknown input fields are rejected. The existing database layer applies its own matching validation before inserts. The web UI may continue requiring positive amounts and a merchant.
-- Errors: all API errors use `{"error":"Readable message","code":"...","details":[{"field":"...","message":"Readable field guidance"}]}`. The web UI displays `error`; validation failures return HTTP 422.
-- Editability: all stored transaction fields are read-only. The existing database contract supports permanent deletion but no update operation.
-- Listing: page-number pagination, default 25 entries and maximum 100; filters are inclusive `start_date`/`end_date`, `category`, and `txn_type`.
-
-The `GET /contract` endpoint reports required fields, nullability, limits, formats, categories, and editability. Database field rules remain defined by the existing database layer and its schema; change those only through the database team's process.
+- Python 3.10 or newer
+- The existing FinBuddy data-layer package, containing db/__init__.py and db/database.py
+- Dependencies from requirements.txt
 
 ## Run locally
 
-Requires Python 3.10 or newer.
+Run these commands from the backend folder in PowerShell:
 
-```sh
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
+~~~powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-Run these commands from this directory. API documentation is available at `http://127.0.0.1:8000/docs`. Supported project layouts put `beckend 3/` beside `finbuddy.ui/`, or put `finbuddy.ui/` inside a sibling `fin-buddy-main/` directory. The data-layer package is `finbuddy.ui/finbuddy/`; the backend detects either layout and uses that package's `data/app.sqlite3` by default. Set `FINBUDDY_DATA_LAYER_DIR` to the existing directory that contains `db/` when the package is elsewhere. Set `FINBUDDY_DB` to another existing database file; it takes precedence over the legacy `SPENDING_DB_PATH` setting. The backend checks for the FinBuddy transaction table and supported schema version before opening the selected database through the existing database layer. A missing or incompatible database is reported to the UI with an actionable message; the backend does not create a replacement database or run migrations. If the data-layer directory cannot be found, set `FINBUDDY_DATA_LAYER_DIR` to its existing location. Any required migration must be handled through the database team.
+$env:FINBUDDY_ENV = "development"
+$env:FINBUDDY_DISABLE_AUTH = "true"
+Remove-Item Env:FINBUDDY_API_TOKEN -ErrorAction SilentlyContinue
 
-## Web UI endpoints
+.\.venv\Scripts\python.exe -m uvicorn main1:app --reload
+~~~
 
-- `GET /api/health` — database availability and transaction count
-- `GET /api/transactions?type=debit&category=Food&search=swiggy` — flat transaction array; `type` accepts `debit`, `credit`, or `all` and defaults to `debit`; `category` accepts `All` or one of the seven categories; `search` matches merchant or category, case-insensitively
-- `POST /api/transactions` — validate and save a transaction, returning the flat UI record
-- `DELETE /api/transactions/{id}` — permanently delete a transaction through the existing database layer
+The current browser UI does not send an Authorization header. Disabling authentication as shown above lets the local browser UI call the API during development. This setting is only allowed in development. Do not use it in production.
 
-The existing web UI expects transaction objects with `id`, `merchant`, `amount`, `category`, `date`, and `txn_type`; the API does not return `raw_text` in list/create responses. Errors use a readable string in the `error` property because that is what the UI reads. Missing files, invalid database files, and schema migrations return clear database-specific messages.
+The API listens at http://127.0.0.1:8000. Interactive API documentation is at http://127.0.0.1:8000/docs.
 
-## Deployment settings and access protection
+To run with bearer-token protection during a local API check, use a development token and leave authentication enabled:
 
-- `FINBUDDY_API_TOKEN` enables bearer-token protection for backend routes. When set, every non-preflight request must include `Authorization: Bearer <token>`. When unset, this protection is off for local development. Set the token through the hosting provider's secret settings; never commit it or place it in browser UI code. The current UI does not send an authorization token, so a deployment must use a trusted server-side gateway that adds the token, or the UI must later be updated to use a proper sign-in flow.
-- A single shared token blocks callers who do not have the token, but it does not create student accounts or separate one student's transactions from another's. Do not treat it as multi-user data isolation.
-- `FINBUDDY_CORS_ORIGINS` adds exact web UI origins allowed to call the API, as a comma-separated list, for example `https://finbuddy.example.com`. The backend already includes local development origins and the Android WebView origin by default. CORS controls which browser pages may call the API; it is not a substitute for authentication.
-- The UI must also be configured to send requests to the deployed backend address, or both UI and API must be served through a same-origin gateway. CORS does not set the UI's API address.
-When access-token protection is enabled, a rejected request returns HTTP `401` in the same readable error format as other API failures. CORS preflight (`OPTIONS`) requests do not require a token so browsers can complete their normal permission check.
+~~~powershell
+$env:FINBUDDY_ENV = "development"
+$env:FINBUDDY_DISABLE_AUTH = "false"
+$env:FINBUDDY_API_TOKEN = "use-a-local-test-token"
+.\.venv\Scripts\python.exe -m uvicorn main1:app --reload
+~~~
 
+Requests must then include Authorization: Bearer <token>. The current browser UI does not add this header, so it cannot use the API while token protection is enabled unless a trusted server-side gateway adds the token or the UI gains a proper sign-in flow. Never put a shared backend token in browser code or an Android package.
 
-Transaction list routes return newest dates first. Rows on the same date are ordered by descending database ID, so repeated requests and paginated results have a deterministic order.
+## Database location
 
-Additional backend endpoints are available at `/health`, `/contract`, `/transactions/parse`, `/transactions`, `/summary`, and `/saving-tips`. These are not called by the current web UI.
+main1.py uses data_layer_path.py to find the existing FinBuddy data layer. Supported layouts place finbuddy.ui beside the backend folder, or place finbuddy.ui inside a sibling fin-buddy-main folder. Set FINBUDDY_DATA_LAYER_DIR to the existing directory that contains db/ if the resolver cannot find it.
 
-Example parse request:
+The database file is selected in this order:
 
-```json
-{"raw_text":"UPI debit of Rs 250.00 to Swiggy on 2026-10-07"}
-```
+1. FINBUDDY_DB
+2. SPENDING_DB_PATH, for older setups
+3. data/app.sqlite3 inside the resolved FinBuddy data layer
 
-Example web UI response shape:
+The selected database file must already exist and must contain the supported FinBuddy schema. The backend checks the database before use. It does not create a replacement database or apply migrations. Have database schema changes handled through the database team's process.
 
-```json
-{
-  "id": 1,
-  "merchant": "Swiggy",
-  "amount": 250.0,
-  "date": "2026-10-07",
-  "txn_type": "debit",
-  "category": "Food"
-}
-```
+## Authentication and CORS
 
-Example list requests: `GET /api/transactions?type=debit&category=All` or `GET /api/transactions?type=debit&category=Food&search=swiggy`.
+FINBUDDY_ENV accepts development or production. Authentication is enabled unless FINBUDDY_DISABLE_AUTH=true is explicitly set in development.
 
-The SMS parser uses starter keyword rules and should be calibrated on representative bank SMS before wider use. The companion Android app can now capture supported outgoing payment notifications and submit them as individual `POST /api/transactions` requests. This is notification-text parsing, not a bank feed. The Android client has no trusted login flow; uploads receive `401` when `FINBUDDY_API_TOKEN` is enabled, so do not embed the shared token in the APK. Batch upload and durable idempotency are not implemented, and a lost successful response can lead to a duplicate retry.
+- In development, FINBUDDY_DISABLE_AUTH=true disables the token check. Do not also set FINBUDDY_API_TOKEN.
+- In production, FINBUDDY_API_TOKEN is required. FINBUDDY_DISABLE_AUTH cannot be enabled.
+- When authentication is enabled, every request except an OPTIONS preflight needs Authorization: Bearer <token>.
+- A shared token does not create student accounts or separate one student's transactions from another's.
+
+The backend allows these local browser origins by default: http://127.0.0.1:5500, http://127.0.0.1:5501, http://localhost:5500, and http://localhost:5501. It also allows the Android WebView origin https://appassets.androidplatform.net. FINBUDDY_CORS_ORIGINS adds exact origins as a comma-separated list. CORS allows browser pages to call the API. It does not configure the UI's API address or replace authentication.
+
+The CORS origin alone does not connect the Android app. The current Android app keeps transactions in WebView browser storage and does not send them to this backend.
+
+## API endpoints
+
+### Web UI endpoints
+
+- GET /api/health returns SQLite availability and transaction count.
+- GET /api/transactions?type=debit&category=Food&search=swiggy returns a flat array. type accepts debit, credit, or all and defaults to debit. category accepts one of the database categories or All. search matches merchant and category text without case sensitivity.
+- POST /api/transactions validates and saves one transaction and returns the flat record expected by the web UI.
+- DELETE /api/transactions/{id} permanently deletes a transaction through the existing database layer.
+
+The web UI record contains id, merchant, amount, category, date, and txn_type. It does not include raw_text.
+
+### Other endpoints
+
+- GET /health is an alias for the health check.
+- GET /contract returns transaction fields, limits, nullability, pagination, and error information.
+- POST /transactions accepts the six transaction fields and returns a resource with a database-generated id.
+- POST /transactions/parse accepts {"raw_text":"..."} and uses starter keyword rules to parse and save a transaction.
+- GET /transactions returns a paginated list. It supports page, page_size, start_date, end_date, category, and txn_type filters.
+- GET /summary returns debit, credit, net, and spending totals by category.
+- GET /saving-tips returns basic tips based on recorded totals.
+
+Transaction fields are raw_text, amount, date, txn_type, merchant, and category. Amounts are INR, non-negative, and limited to two decimal places. Dates use YYYY-MM-DD. txn_type is debit or credit. merchant may be null. Categories are Food, Travel, Shopping, Bills/Recharge, Fees, Entertainment, and Others. Unknown fields and invalid values are rejected. Existing transactions are read-only except for permanent deletion.
+
+Validation failures return HTTP 422. An invalid or missing transaction returns an appropriate error response. Database access errors identify missing or incompatible FinBuddy database files without creating or modifying the schema.
+
+The SMS parser uses starter keyword rules. Calibrate it with representative bank SMS before wider use. It is text parsing and is not a bank feed.
+
+## Tests
+
+Install the dependencies with pip install -r requirements.txt and run the current automated suite with python -m pytest. The current tests cover data-layer path resolution and a missing-database health check in main.py. They do not currently test main1.py's request authentication or full API behavior.
+
